@@ -93,6 +93,11 @@ more than one eight-channel sender identity. WAREMA documents individual
 and group pairing, including *Patentlernen* for compatible receivers that
 share a supply, in sections 4.5 and 4.6 of its
 [EWFS application guide](https://media.warema.com/dokumente/511633/816682_k.pdf).
+Identify the shared feeder and check the motor's upper and lower limits
+before using that procedure. The guide describes replacing a main channel
+while retaining the secondary channels. Confirm the individual channel
+and the existing weather-station response on the first shutter before
+changing the others.
 
 For stations, save separate captures of known south and west events before
 mapping sender identities.

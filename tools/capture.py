@@ -15,6 +15,8 @@ def record(port, log, mode, seconds):
         if line:
             timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
             print(f"{timestamp} {line}", file=log, flush=True)
+        if line.startswith("ERR "):
+            raise SystemExit(line)
         return line
 
     port.write(f"{mode}\n".encode("ascii"))
@@ -30,7 +32,7 @@ def record(port, log, mode, seconds):
             line = save(port.readline())
             if line.startswith("PULSES_US "):
                 bursts += 1
-            elif line.startswith(("OK ", "ERR ")):
+            elif line.startswith("OK "):
                 print(line)
                 return bursts
     except KeyboardInterrupt:
@@ -42,7 +44,7 @@ def record(port, log, mode, seconds):
         line = save(port.readline())
         if line.startswith("PULSES_US "):
             bursts += 1
-        elif line.startswith(("OK ", "ERR ")):
+        elif line.startswith("OK "):
             print(line)
             return bursts
     raise SystemExit("Timed out waiting for the board to acknowledge the stop command.")

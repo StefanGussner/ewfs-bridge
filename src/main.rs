@@ -11,7 +11,7 @@ use core::panic::PanicInfo;
 use esp_hal::{
     Blocking,
     delay::Delay,
-    gpio::{DriveStrength, Input, InputConfig, Level, Output, OutputConfig},
+    gpio::{Input, InputConfig, Level, Output, OutputConfig},
     time::Instant,
     usb_serial_jtag::UsbSerialJtag,
 };
@@ -27,11 +27,11 @@ fn main() -> ! {
     let pins = esp_hal::init(esp_hal::Config::default());
     let recv = Input::new(pins.GPIO4, InputConfig::default());
     let mut usb = UsbSerialJtag::new(pins.USB_DEVICE);
-    let spi_output = OutputConfig::default().with_drive_strength(DriveStrength::_40mA);
+    let spi_output = OutputConfig::default();
     let mut radio = Radio::new(
         pins.SPI2,
         Output::new(pins.GPIO10, Level::High, spi_output),
-        Output::new(pins.GPIO6, Level::High, spi_output),
+        Output::new(pins.GPIO6, Level::Low, spi_output),
         Output::new(pins.GPIO7, Level::Low, spi_output),
         Input::new(pins.GPIO5, InputConfig::default()),
     );

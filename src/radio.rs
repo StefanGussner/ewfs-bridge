@@ -2,10 +2,9 @@ use core::fmt;
 use esp_hal::{
     Blocking,
     delay::Delay,
-    gpio::{Input, Output},
+    gpio::{DriveStrength, Input, Level, Output, OutputConfig, OutputSignal},
     peripherals::SPI2,
     spi::master::{Config, Spi},
-    time::Rate,
 };
 
 use crate::ewfs::TX_BYTES;
@@ -26,22 +25,19 @@ const TX_PACKET_US: u32 = (TX_PACKET_BYTES as u32 * 8 * 1_000_000).div_ceil(4_50
 const TX_REPEATS: usize = 10;
 
 // FREQ assumes the Ebyte module's 26 MHz crystal.
-const EWFS_COMMON: &[(u8, u8)] = &[
+const EWFS_RX: &[(u8, u8)] = &[
+    (0x00, 0x0d), // IOCFG2: asynchronous receive data
     (0x02, 0x2e), // IOCFG0: high impedance
     (0x07, 0x00), // PKTCTRL1: no packet filtering
+    (0x08, 0x30), // PKTCTRL0: asynchronous serial mode
     (0x0a, 0x00), // CHANNR
     (0x0d, 0x10), // FREQ2
     (0x0e, 0xb0), // FREQ1
     (0x0f, 0x71), // FREQ0: 433.92 MHz
-    (0x12, 0x30), // MDMCFG2: OOK, no hardware preamble or sync
-    (0x18, 0x18), // MCSM0: calibrate when entering RX or TX from idle
-];
-
-const EWFS_RX: &[(u8, u8)] = &[
-    (0x00, 0x0d), // IOCFG2: asynchronous receive data
-    (0x08, 0x30), // PKTCTRL0: asynchronous serial mode
     (0x10, 0xa6), // MDMCFG4: ~135 kHz RX bandwidth
     (0x11, 0x83), // MDMCFG3: ~2.4 kBaud with exponent 6
+    (0x12, 0x30), // MDMCFG2: OOK, no hardware preamble or sync
+    (0x18, 0x18), // MCSM0: calibrate when entering RX from idle
     (0x1b, 0x05), // AGCCTRL2: TI DN022 starting point
     (0x1c, 0x00), // AGCCTRL1
     (0x1d, 0x91), // AGCCTRL0
@@ -49,18 +45,29 @@ const EWFS_RX: &[(u8, u8)] = &[
 
 const EWFS_TX: &[(u8, u8)] = &[
     (0x00, 0x2e),                  // IOCFG2: high impedance
+    (0x02, 0x2e),                  // IOCFG0: high impedance
     (0x06, TX_PACKET_BYTES as u8), // PKTLEN
+    (0x07, 0x00),                  // PKTCTRL1: no packet filtering
     (0x08, 0x00),                  // PKTCTRL0: fixed length, no CRC or whitening
+    (0x0a, 0x00),                  // CHANNR
+    (0x0d, 0x10),                  // FREQ2
+    (0x0e, 0xb0),                  // FREQ1
+    (0x0f, 0x71),                  // FREQ0: 433.92 MHz
     (0x10, 0xa7),                  // MDMCFG4: symbol rate exponent 7
     (0x11, 0x6b),                  // MDMCFG3: 4,500.4 symbols/s with exponent 7
+    (0x12, 0x30),                  // MDMCFG2: OOK, no hardware preamble or sync
     (0x17, 0x00),                  // MCSM1: return to idle after the packet
+    (0x18, 0x18),                  // MCSM0: calibrate when entering TX from idle
     (0x22, 0x11),                  // FREND0: select PATABLE[1] for OOK high
 ];
 
 pub struct Radio {
     cs: Output<'static>,
-    spi: Spi<'static, Blocking>,
+    clock: Output<'static>,
+    mosi: Output<'static>,
     miso: Input<'static>,
+    spi: Spi<'static, Blocking>,
+    hardware_spi: bool,
     delay: Delay,
 }
 
@@ -80,6 +87,7 @@ pub enum Error {
         actual: u8,
     },
     NotReceiving(u8),
+    NotIdle(u8),
     PowerTableMismatch,
     TxQueueMismatch {
         expected: usize,
@@ -113,6 +121,9 @@ impl fmt::Display for Error {
             Self::NotReceiving(state) => {
                 write!(f, "CC1101 did not enter RX (MARCSTATE=0x{state:02x})")
             }
+            Self::NotIdle(state) => {
+                write!(f, "CC1101 did not return to idle (MARCSTATE=0x{state:02x})")
+            }
             Self::PowerTableMismatch => f.write_str("CC1101 power table verification failed"),
             Self::TxQueueMismatch { expected, actual } => write!(
                 f,
@@ -130,30 +141,22 @@ impl fmt::Display for Error {
 impl Radio {
     pub fn new(
         peripheral: SPI2<'static>,
-        mut cs: Output<'static>,
+        cs: Output<'static>,
         clock: Output<'static>,
         mosi: Output<'static>,
         miso: Input<'static>,
     ) -> Self {
-        let delay = Delay::new();
-        // Power-on reset preamble. SCLK starts high and SI starts low.
-        cs.set_low();
-        delay.delay_micros(5);
-        cs.set_high();
-        delay.delay_micros(50);
-        let spi = Spi::new(
-            peripheral,
-            Config::default().with_frequency(Rate::from_mhz(1)),
-        )
-        .unwrap()
-        .with_sck(clock)
-        .with_mosi(mosi)
-        .with_miso(miso.peripheral_input());
+        let spi = Spi::new(peripheral, Config::default())
+            .unwrap()
+            .with_miso(miso.peripheral_input());
         Self {
             cs,
-            spi,
+            clock,
+            mosi,
             miso,
-            delay,
+            spi,
+            hardware_spi: false,
+            delay: Delay::new(),
         }
     }
 
@@ -185,6 +188,30 @@ impl Radio {
     }
 
     pub fn transmit(&mut self, packet: &[u8; TX_BYTES], muted: bool) -> Result<(), Error> {
+        // GPIO-clocked SPI preserves command access in asynchronous RX.
+        // Switch to the peripheral for packet TX, which needs a reliable
+        // burst write to the FIFO, then restore GPIO control for RX.
+        let faster = OutputConfig::default().with_drive_strength(DriveStrength::_40mA);
+        self.cs.apply_config(&faster);
+        self.clock.apply_config(&faster);
+        self.mosi.apply_config(&faster);
+        OutputSignal::FSPICLK.connect_to(&self.clock);
+        OutputSignal::FSPID.connect_to(&self.mosi);
+        self.hardware_spi = true;
+
+        let result = self.transmit_packets(packet, muted);
+
+        OutputSignal::GPIO.connect_to(&self.clock);
+        OutputSignal::GPIO.connect_to(&self.mosi);
+        let slower = OutputConfig::default();
+        self.cs.apply_config(&slower);
+        self.clock.apply_config(&slower);
+        self.mosi.apply_config(&slower);
+        self.hardware_spi = false;
+        result
+    }
+
+    fn transmit_packets(&mut self, packet: &[u8; TX_BYTES], muted: bool) -> Result<(), Error> {
         self.configure(EWFS_TX)?;
         // PATABLE[0] is off. PATABLE[1] is also off for the bench check.
         let high = if muted { 0 } else { 0x1d };
@@ -244,7 +271,7 @@ impl Radio {
 
     fn configure(&mut self, profile: &[(u8, u8)]) -> Result<(), Error> {
         self.identify()?;
-        for &(address, expected) in EWFS_COMMON.iter().chain(profile) {
+        for &(address, expected) in profile {
             let mut actual = 0;
             for _ in 0..3 {
                 self.transaction(&[address, expected])?;
@@ -267,14 +294,40 @@ impl Radio {
 
     pub fn idle(&mut self) -> Result<(), Error> {
         self.transaction(&[SIDLE])?;
-        Ok(())
+        for _ in 0..5 {
+            let state = self.read_status(MARCSTATE)? & 0x1f;
+            if state == 0x01 {
+                return Ok(());
+            }
+            self.delay.delay_millis(1);
+        }
+        self.reset()?;
+        let state = self.read_status(MARCSTATE)? & 0x1f;
+        if state == 0x01 {
+            Ok(())
+        } else {
+            Err(Error::NotIdle(state))
+        }
     }
 
     fn reset(&mut self) -> Result<(), Error> {
+        if self.hardware_spi {
+            self.transaction(&[SRES])?;
+            return Ok(());
+        }
+        self.cs.set_high();
+        self.clock.set_high();
+        self.mosi.set_low();
+        self.cs.set_low();
+        self.delay.delay_micros(5);
+        self.cs.set_high();
+        self.delay.delay_micros(50);
+        self.clock.set_low();
+
         self.cs.set_low();
         self.delay.delay_micros(2);
         let result = self.wait_ready().and_then(|()| {
-            self.spi.transfer(&mut [SRES]).map_err(Error::Spi)?;
+            self.exchange(SRES);
             self.wait_ready()
         });
         self.cs.set_high();
@@ -288,14 +341,21 @@ impl Radio {
     }
 
     fn transaction(&mut self, bytes: &[u8]) -> Result<u8, Error> {
-        let mut buffer = [0; TX_PACKET_BYTES + 1];
-        let buffer = &mut buffer[..bytes.len()];
-        buffer.copy_from_slice(bytes);
         self.cs.set_low();
         self.delay.delay_micros(2);
         let result = self.wait_ready().and_then(|()| {
-            self.spi.transfer(buffer).map_err(Error::Spi)?;
-            Ok(buffer[buffer.len() - 1])
+            if self.hardware_spi {
+                let mut buffer = [0; TX_PACKET_BYTES + 1];
+                let buffer = &mut buffer[..bytes.len()];
+                buffer.copy_from_slice(bytes);
+                self.spi.transfer(buffer).map_err(Error::Spi)?;
+                return Ok(buffer[buffer.len() - 1]);
+            }
+            let mut last = 0;
+            for &byte in bytes {
+                last = self.exchange(byte);
+            }
+            Ok(last)
         });
         self.delay.delay_micros(2);
         self.cs.set_high();
@@ -313,5 +373,18 @@ impl Radio {
             self.delay.delay_micros(1);
         }
         Err(Error::ReadyTimeout)
+    }
+
+    fn exchange(&mut self, byte: u8) -> u8 {
+        let mut received = 0;
+        for shift in (0..8).rev() {
+            self.mosi.set_level(Level::from(byte & (1 << shift) != 0));
+            self.delay.delay_micros(2);
+            self.clock.set_high();
+            self.delay.delay_micros(2);
+            received = (received << 1) | u8::from(self.miso.is_high());
+            self.clock.set_low();
+        }
+        received
     }
 }
