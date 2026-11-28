@@ -1,7 +1,7 @@
 //! Apply the firmware's EWFS decoder to saved serial captures on the host.
 
 #[path = "../src/ewfs.rs"]
-mod ewfs;
+pub mod ewfs;
 
 use std::{env, fs, io, path::Path, process::ExitCode};
 

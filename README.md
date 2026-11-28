@@ -3,7 +3,9 @@
 Rust firmware for the YD-ESP32-C3 and the Ebyte E07-M1101D-SMA (CC1101).
 It verifies the SPI wiring and captures EWFS pulses at 433.92 MHz. Reception
 was bench-tested with STOP on channels 1 and 2 of a WAREMA Handsender 8K
-(article 2035343). Transmission and Home Assistant integration are future steps.
+(article 2035343). The firmware can also encode and transmit handheld
+movement commands. A shutter response and Home Assistant integration still
+need to be verified.
 
 | ESP32-C3 | CC1101 | Jumper |
 | --- | --- | --- |
@@ -16,8 +18,8 @@ was bench-tested with STOP on channels 1 and 2 of a WAREMA Handsender 8K
 | GPIO4 | 8 GDO2 | Teal |
 
 Use the board's native `USB` socket for power, flashing and the console.
-Leave the purple GDO0 wire disconnected and attach the 433 MHz antenna for
-receive tests.
+Leave the purple GDO0 wire disconnected. Transmission uses the CC1101's
+SPI FIFO. Attach the 433 MHz antenna before any RF test.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -38,12 +40,18 @@ Open the native serial port at 115200 and send each command with a newline.
 - `raw` prints timestamped bursts at 433.92 MHz without requiring the
   handheld's sync pattern. Run it near each weather station to look for
   station traffic. It stops after 10 minutes or Ctrl-C.
+- `tx-check` runs the transmit sequence with both RF power settings muted.
+  It checks that the CC1101 loads and drains the FIFO and returns to idle.
+- `send <sender-hex> <channel> <up|down|stop>` transmits on the air. Use the
+  sender ID and channel learned by the shutter you intend to move. Channels
+  are numbered 1–8. The result reports completion at the radio. EWFS
+  handheld commands have no acknowledgment from the shutter.
 - `help` lists the commands.
 
 The capture line starts with `PULSES_US` and time since the capture began.
 Positive durations represent
-carrier on and negative durations carrier off. Keep separate captures of
-Up, Down and Stop from one channel before working on decoding and transmit.
+carrier on and negative durations carrier off. Save separate captures of
+Up, Down and Stop to verify a new handheld model.
 The timing filter uses the long sync pulses and Manchester pulse widths in
 the [published handheld captures](https://github.com/karloscampus/EWFS_codes).
 Compare unknown variants directly at GDO2 with a logic analyzer.

@@ -11,10 +11,11 @@ use core::panic::PanicInfo;
 use esp_hal::{
     Blocking,
     delay::Delay,
-    gpio::{Input, InputConfig, Level, Output, OutputConfig},
+    gpio::{DriveStrength, Input, InputConfig, Level, Output, OutputConfig},
     time::Instant,
     usb_serial_jtag::UsbSerialJtag,
 };
+use ewfs::{HandheldFrame, Movement};
 use radio::Radio;
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -26,10 +27,12 @@ fn main() -> ! {
     let pins = esp_hal::init(esp_hal::Config::default());
     let recv = Input::new(pins.GPIO4, InputConfig::default());
     let mut usb = UsbSerialJtag::new(pins.USB_DEVICE);
+    let spi_output = OutputConfig::default().with_drive_strength(DriveStrength::_40mA);
     let mut radio = Radio::new(
-        Output::new(pins.GPIO10, Level::High, OutputConfig::default()),
-        Output::new(pins.GPIO6, Level::Low, OutputConfig::default()),
-        Output::new(pins.GPIO7, Level::Low, OutputConfig::default()),
+        pins.SPI2,
+        Output::new(pins.GPIO10, Level::High, spi_output),
+        Output::new(pins.GPIO6, Level::High, spi_output),
+        Output::new(pins.GPIO7, Level::Low, spi_output),
         Input::new(pins.GPIO5, InputConfig::default()),
     );
 
@@ -65,7 +68,10 @@ fn main() -> ! {
 fn handle_command(line: &[u8], usb: &mut Console, radio: &mut Radio, recv: &Input<'_>) {
     match line {
         b"help" => {
-            let _ = writeln!(usb, "EWFS bench firmware. Commands: info, capture, raw\r");
+            let _ = writeln!(
+                usb,
+                "Commands: info, capture, raw, tx-check, send <sender-hex> <channel> <up|down|stop>\r"
+            );
         }
         b"info" => match radio.identify() {
             Ok(id) => {
@@ -81,8 +87,52 @@ fn handle_command(line: &[u8], usb: &mut Console, radio: &mut Radio, recv: &Inpu
         },
         b"capture" => receive(usb, radio, recv, Filter::Handheld),
         b"raw" => receive(usb, radio, recv, Filter::Raw),
+        b"tx-check" => {
+            let frame = HandheldFrame::for_movement(0x12345, 2, Movement::Stop).unwrap();
+            transmit(usb, radio, frame, true);
+        }
+        [b's', b'e', b'n', b'd', b' ', args @ ..] => match parse_movement(args) {
+            Some(frame) => transmit(usb, radio, frame, false),
+            None => {
+                let _ = writeln!(
+                    usb,
+                    "ERR use send <18-bit hex sender> <channel 1-8> <up|down|stop>\r"
+                );
+            }
+        },
         _ => {
             let _ = writeln!(usb, "ERR unknown command. Try help\r");
+        }
+    }
+}
+
+fn parse_movement(args: &[u8]) -> Option<HandheldFrame> {
+    let mut args = core::str::from_utf8(args).ok()?.split_ascii_whitespace();
+    let sender = args.next()?;
+    let sender = u32::from_str_radix(sender.strip_prefix("0x").unwrap_or(sender), 16).ok()?;
+    let channel = args.next()?.parse().ok()?;
+    let movement = match args.next()? {
+        "up" => Movement::Up,
+        "down" => Movement::Down,
+        "stop" => Movement::Stop,
+        _ => return None,
+    };
+    if args.next().is_some() {
+        return None;
+    }
+    HandheldFrame::for_movement(sender, channel, movement)
+}
+
+fn transmit(usb: &mut Console, radio: &mut Radio, frame: HandheldFrame, muted: bool) {
+    match radio.transmit(&frame.tx_packet(), muted) {
+        Ok(()) if muted => {
+            let _ = writeln!(usb, "OK transmit check completed with PA muted\r");
+        }
+        Ok(()) => {
+            let _ = writeln!(usb, "OK transmitted {frame}\r");
+        }
+        Err(error) => {
+            let _ = writeln!(usb, "ERR {error}\r");
         }
     }
 }

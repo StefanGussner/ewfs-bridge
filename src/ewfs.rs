@@ -1,4 +1,4 @@
-//! Decoder for the published EWFS Handsender 8K pulse format.
+//! Published EWFS Handsender 8K pulse format.
 
 use core::fmt;
 
@@ -59,9 +59,9 @@ pub fn decode_handheld(pulses: &[i16]) -> Option<HandheldFrame> {
 
     loop {
         let [a, b, c, d] = indices;
-        let command = groups(&pulses[a + 1..b], 14);
-        let sender_hi = groups(&pulses[b + 1..c], 9);
-        let sender_lo = groups(&pulses[c + 1..d], 9);
+        let command = groups(&pulses[a + 1..b], COMMAND_BITS);
+        let sender_hi = groups(&pulses[b + 1..c], SENDER_GROUP_BITS);
+        let sender_lo = groups(&pulses[c + 1..d], SENDER_GROUP_BITS);
         for command in command.into_iter().flatten() {
             if !sync_matches(pulses[a], false, command.leading_high) {
                 continue;
@@ -76,7 +76,7 @@ pub fn decode_handheld(pulses: &[i16]) -> Option<HandheldFrame> {
                     {
                         return Some(HandheldFrame {
                             command_word: command.word,
-                            sender: u32::from(high.word) << 9 | u32::from(low.word),
+                            sender: u32::from(high.word) << SENDER_GROUP_BITS | u32::from(low.word),
                         });
                     }
                 }
@@ -86,13 +86,76 @@ pub fn decode_handheld(pulses: &[i16]) -> Option<HandheldFrame> {
     }
 }
 
+const COMMAND_BITS: usize = 14;
+const SENDER_GROUP_BITS: usize = 9;
+
+// CC1101 packet mode clocks these bits out at about 4,500 symbols/s, MSB first.
+// Four symbols give an 889 µs Manchester half-bit and 22 give a 4,889 µs sync.
+const HALF_BIT_SYMBOLS: usize = 4;
+const SYNC_SYMBOLS: usize = 22;
+pub const TX_BYTES: usize =
+    (4 * SYNC_SYMBOLS + (COMMAND_BITS + 2 * SENDER_GROUP_BITS) * 2 * HALF_BIT_SYMBOLS).div_ceil(8);
+
+#[derive(Clone, Copy)]
+pub enum Movement {
+    Up,
+    Down,
+    Stop,
+}
+
+impl HandheldFrame {
+    pub fn for_movement(sender: u32, channel: u8, movement: Movement) -> Option<Self> {
+        if sender >= 1 << (2 * SENDER_GROUP_BITS) || !(1..=8).contains(&channel) {
+            return None;
+        }
+        let (prefix, operation) = match movement {
+            Movement::Up => (0b01110100, 0b111),
+            Movement::Down => (0b01110100, 0b110),
+            Movement::Stop => (0b00110100, 0b001),
+        };
+        let command_word = (prefix << 6) | (u16::from(8 - channel) << 3) | operation;
+        Some(Self {
+            command_word,
+            sender,
+        })
+    }
+
+    pub fn tx_packet(self) -> [u8; TX_BYTES] {
+        let mut packet = [0; TX_BYTES];
+        let mut offset = 0;
+        let mut append = |high: bool, count: usize| {
+            if high {
+                for bit in offset..offset + count {
+                    packet[bit / 8] |= 0x80 >> (bit % 8);
+                }
+            }
+            offset += count;
+        };
+
+        for (word, bits) in [
+            (u32::from(self.command_word), COMMAND_BITS),
+            (self.sender >> SENDER_GROUP_BITS, SENDER_GROUP_BITS),
+            (self.sender, SENDER_GROUP_BITS),
+        ] {
+            append(true, SYNC_SYMBOLS);
+            for bit in (0..bits).rev() {
+                let one = word & (1 << bit) != 0;
+                append(!one, HALF_BIT_SYMBOLS);
+                append(one, HALF_BIT_SYMBOLS);
+            }
+        }
+        append(true, SYNC_SYMBOLS);
+        packet
+    }
+}
+
 fn sync_matches(pulse: i16, before: bool, after: bool) -> bool {
     let expected = SYNC_US + HALF_BIT_US * (i32::from(before) + i32::from(after));
     i32::from(pulse).abs_diff(expected) <= SYNC_TOLERANCE_US
 }
 
 fn groups(pulses: &[i16], bits: usize) -> [Option<Group>; 2] {
-    let mut halves = [false; 28];
+    let mut halves = [false; 2 * COMMAND_BITS];
     let mut used = 0;
     for (index, &pulse) in pulses.iter().enumerate() {
         if index > 0 && (pulse > 0) == (pulses[index - 1] > 0) {
@@ -201,5 +264,53 @@ mod tests {
         let (pulses, len) = waveform(["00100100111001", "000110101", "001010100"]);
         let frame = decode_handheld(&pulses[..len]).unwrap();
         assert_eq!(frame.channel(), None);
+    }
+
+    #[test]
+    fn encodes_the_published_control_words() {
+        for (channel, movement, word) in [
+            (1, Movement::Up, 0b01110100111111),
+            (2, Movement::Down, 0b01110100110110),
+            (2, Movement::Stop, 0b00110100110001),
+            (5, Movement::Up, 0b01110100011111),
+            (8, Movement::Stop, 0b00110100000001),
+        ] {
+            assert_eq!(
+                HandheldFrame::for_movement(0x12345, channel, movement)
+                    .unwrap()
+                    .command_word,
+                word
+            );
+        }
+        assert!(HandheldFrame::for_movement(0x40000, 1, Movement::Up).is_none());
+        assert!(HandheldFrame::for_movement(0x12345, 0, Movement::Up).is_none());
+        assert!(HandheldFrame::for_movement(0x12345, 9, Movement::Up).is_none());
+    }
+
+    #[test]
+    fn cc1101_symbols_form_the_reference_waveform() {
+        let sender = 0b000110101_001010100;
+        let frame = HandheldFrame::for_movement(sender, 2, Movement::Stop).unwrap();
+        let packet = frame.tx_packet();
+        let (reference, len) = waveform(["00110100110001", "000110101", "001010100"]);
+        let mut pulses = [0i16; 75];
+        let mut count = 0;
+        for high in packet
+            .into_iter()
+            .flat_map(|byte| (0..8).rev().map(move |bit| byte & (1 << bit) != 0))
+        {
+            let width = if high { 222 } else { -222 };
+            if count > 0 && (pulses[count - 1] > 0) == high {
+                pulses[count - 1] += width;
+            } else {
+                pulses[count] = width;
+                count += 1;
+            }
+        }
+        assert_eq!(count, len);
+        for (&actual, expected) in pulses[..count].iter().zip(reference) {
+            assert!(actual.abs_diff(expected) <= 125, "{actual} vs {expected}");
+        }
+        assert_eq!(decode_handheld(&pulses[..count]), Some(frame));
     }
 }
