@@ -1,0 +1,12 @@
+[package]
+name = "ewfs-bridge"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+esp-hal = { version = "=1.1.2", features = ["esp32c3", "unstable"] }
+esp-bootloader-esp-idf = { version = "=0.5.0", features = ["esp32c3"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"

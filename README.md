@@ -1,0 +1,93 @@
+# EWFS bench firmware
+
+Rust firmware for the YD-ESP32-C3 and the Ebyte E07-M1101D-SMA (CC1101).
+It verifies the SPI wiring and captures EWFS pulses at 433.92 MHz. Reception
+was bench-tested with STOP on channels 1 and 2 of a WAREMA Handsender 8K
+(article 2035343). Transmission and Home Assistant integration are future steps.
+
+| ESP32-C3 | CC1101 | Jumper |
+| --- | --- | --- |
+| GND | 1 GND | Black |
+| 3.3V | 2 VCC | Olive |
+| GPIO10 | 4 CSN | Red |
+| GPIO6 | 5 SCK | Orange |
+| GPIO7 | 6 MOSI | Yellow |
+| GPIO5 | 7 MISO | Blue |
+| GPIO4 | 8 GDO2 | Teal |
+
+Use the board's native `USB` socket for power, flashing and the console.
+Leave the purple GDO0 wire disconnected and attach the 433 MHz antenna for
+receive tests.
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --release
+espflash flash --chip esp32c3 --port /dev/cu.usbmodem213201 --before usb-reset --after watchdog-reset target/riscv32imc-unknown-none-elf/release/ewfs-bridge
+```
+
+The example port is the one detected on the Mac. Use the corresponding
+`/dev/cu.usbmodem*` if it changes. The flash command writes the bootloader,
+partition table and application.
+
+Open the native serial port at 115200 and send each command with a newline.
+
+- `info` resets the radio and reads PARTNUM and VERSION.
+- `capture` verifies the OOK configuration, enters receive mode for up to
+  12 seconds and returns the first burst the EWFS decoder can parse.
+  Press a button on the original remote after the console prints READY.
+- `raw` prints timestamped bursts at 433.92 MHz without requiring the
+  handheld's sync pattern. Run it near each weather station to look for
+  station traffic. It stops after 10 minutes or Ctrl-C.
+- `help` lists the commands.
+
+The capture line starts with `PULSES_US` and time since the capture began.
+Positive durations represent
+carrier on and negative durations carrier off. Keep separate captures of
+Up, Down and Stop from one channel before working on decoding and transmit.
+The timing filter uses the long sync pulses and Manchester pulse widths in
+the [published handheld captures](https://github.com/karloscampus/EWFS_codes).
+Compare unknown variants directly at GDO2 with a logic analyzer.
+
+To save the timings with host timestamps, install `pyserial` and run:
+
+```sh
+mkdir -p captures
+python3 tools/capture.py /dev/cu.usbmodem213201 captures/south.txt --seconds 600
+```
+
+The capture tool uses the serial connection exclusively. Close any serial
+monitor first. Raw output includes unrelated signals in the 433 MHz band.
+
+The firmware prints `EWFS_CANDIDATE` after each burst it can decode. To
+decode a saved log on a computer, including logs recorded before the decoder
+was flashed, use the same decoder on the host:
+
+```sh
+rustc --edition=2024 tools/decode.rs -o target/ewfs-decode
+target/ewfs-decode captures/*.txt
+```
+
+Repeated lines can be copies of the same transmission. Channel and command
+labels apply to the published handheld control word. Other decodable frames
+show the sender bits and raw word for comparison with labelled captures.
+
+### Shutter and station setup
+
+The current remote channel drives all shutters together. To control a
+shutter individually, its EWFS receiver needs an address or channel that
+the other receivers haven't learned. Check the receiver model and its
+pairing instructions before putting any receiver into learn mode. Leave
+the south and west stations paired to their respective groups so wind
+protection stays local to the original equipment.
+
+Start with one individual shutter channel. Nine individual shutters need
+more than one eight-channel sender identity. WAREMA documents individual
+and group pairing, including *Patentlernen* for compatible receivers that
+share a supply, in sections 4.5 and 4.6 of its
+[EWFS application guide](https://media.warema.com/dokumente/511633/816682_k.pdf).
+
+For stations, save separate captures of known south and west events before
+mapping sender identities.
+WAREMA documents weather-triggered movements and periodic heartbeats for
+the eco. Captures are needed to determine which fields the stations send.
+[WAREMA eco manual](https://media.warema.com/dokumente/516285/warema_2032994_alhb_de_v2.pdf)
