@@ -19,6 +19,7 @@ const VERSION: u8 = 0x31;
 const MARCSTATE: u8 = 0x35;
 const TXBYTES: u8 = 0x3a;
 const PATABLE: u8 = 0x3e;
+const OOK_HIGH_433_MHZ_0_DBM: u8 = 0x60; // CC1101 datasheet, Table 39
 const TX_FIFO_BURST: u8 = 0x7f;
 const TX_PACKET_BYTES: usize = TX_BYTES + 1; // end the last sync with a low byte
 const TX_PADDING_BYTES: usize = 2; // extra carrier-off bytes for FIFO prefetch
@@ -228,7 +229,7 @@ impl Radio {
     fn transmit_packets(&mut self, packet: &[u8; TX_BYTES], muted: bool) -> Result<(), Error> {
         self.configure(EWFS_TX)?;
         // PATABLE[0] is off. PATABLE[1] is also off for the bench check.
-        let high = if muted { 0 } else { 0x1d };
+        let high = if muted { 0 } else { OOK_HIGH_433_MHZ_0_DBM };
         self.transaction(&[0x40 | PATABLE, 0, high])?;
         if self.transaction(&[0x80 | PATABLE, 0])? != 0
             || self.transaction(&[0xc0 | PATABLE, 0, 0])? != high
