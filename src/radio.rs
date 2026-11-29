@@ -21,6 +21,9 @@ const TXBYTES: u8 = 0x3a;
 const PATABLE: u8 = 0x3e;
 const TX_FIFO_BURST: u8 = 0x7f;
 const TX_PACKET_BYTES: usize = TX_BYTES + 1; // end the last sync with a low byte
+const TX_PADDING_BYTES: usize = 2; // extra carrier-off bytes for FIFO prefetch
+const TX_FIFO_BYTES: usize = TX_PACKET_BYTES + TX_PADDING_BYTES;
+const TX_LOAD_CHUNK_BYTES: usize = 8;
 const TX_PACKET_US: u32 = (TX_PACKET_BYTES as u32 * 8 * 1_000_000).div_ceil(4_500);
 const TX_REPEATS: usize = 10;
 
@@ -93,7 +96,10 @@ pub enum Error {
         expected: usize,
         actual: u8,
     },
-    TxUnderflow,
+    TxUnderflow {
+        state: u8,
+        bytes: u8,
+    },
     TxIncomplete {
         state: u8,
         bytes: u8,
@@ -129,7 +135,10 @@ impl fmt::Display for Error {
                 f,
                 "CC1101 TX FIFO contained {actual} bytes after loading {expected}"
             ),
-            Self::TxUnderflow => f.write_str("CC1101 transmit FIFO underflow"),
+            Self::TxUnderflow { state, bytes } => write!(
+                f,
+                "CC1101 transmit FIFO underflow (MARCSTATE=0x{state:02x}, TXBYTES=0x{bytes:02x})"
+            ),
             Self::TxIncomplete { state, bytes } => write!(
                 f,
                 "CC1101 did not finish transmitting (MARCSTATE=0x{state:02x}, TXBYTES=0x{bytes:02x})"
@@ -188,27 +197,32 @@ impl Radio {
     }
 
     pub fn transmit(&mut self, packet: &[u8; TX_BYTES], muted: bool) -> Result<(), Error> {
-        // GPIO-clocked SPI preserves command access in asynchronous RX.
-        // Switch to the peripheral for packet TX, which needs a reliable
-        // burst write to the FIFO, then restore GPIO control for RX.
-        let faster = OutputConfig::default().with_drive_strength(DriveStrength::_40mA);
-        self.cs.apply_config(&faster);
-        self.clock.apply_config(&faster);
-        self.mosi.apply_config(&faster);
-        OutputSignal::FSPICLK.connect_to(&self.clock);
-        OutputSignal::FSPID.connect_to(&self.mosi);
-        self.hardware_spi = true;
-
+        self.use_hardware_spi(true);
         let result = self.transmit_packets(packet, muted);
-
-        OutputSignal::GPIO.connect_to(&self.clock);
-        OutputSignal::GPIO.connect_to(&self.mosi);
-        let slower = OutputConfig::default();
-        self.cs.apply_config(&slower);
-        self.clock.apply_config(&slower);
-        self.mosi.apply_config(&slower);
-        self.hardware_spi = false;
+        self.use_hardware_spi(false);
         result
+    }
+
+    fn use_hardware_spi(&mut self, enabled: bool) {
+        if self.hardware_spi == enabled {
+            return;
+        }
+        let output = OutputConfig::default();
+        let output = if enabled {
+            OutputSignal::FSPICLK.connect_to(&self.clock);
+            OutputSignal::FSPID.connect_to(&self.mosi);
+            output.with_drive_strength(DriveStrength::_40mA)
+        } else {
+            self.clock.set_low();
+            self.mosi.set_low();
+            OutputSignal::GPIO.connect_to(&self.clock);
+            OutputSignal::GPIO.connect_to(&self.mosi);
+            output
+        };
+        self.cs.apply_config(&output);
+        self.clock.apply_config(&output);
+        self.mosi.apply_config(&output);
+        self.hardware_spi = enabled;
     }
 
     fn transmit_packets(&mut self, packet: &[u8; TX_BYTES], muted: bool) -> Result<(), Error> {
@@ -222,9 +236,8 @@ impl Radio {
             return Err(Error::PowerTableMismatch);
         }
 
-        let mut fifo = [0; TX_PACKET_BYTES + 1];
-        fifo[0] = TX_FIFO_BURST;
-        fifo[1..=TX_BYTES].copy_from_slice(packet);
+        let mut fifo = [0; TX_FIFO_BYTES];
+        fifo[..TX_BYTES].copy_from_slice(packet);
 
         for repeat in 0..TX_REPEATS {
             if repeat > 0 {
@@ -239,16 +252,24 @@ impl Radio {
     }
 
     fn transmit_once(&mut self, fifo: &[u8]) -> Result<(), Error> {
+        self.use_hardware_spi(true);
         self.transaction(&[SFTX])?;
-        self.transaction(fifo)?;
+        let mut burst = [0; TX_LOAD_CHUNK_BYTES + 1];
+        burst[0] = TX_FIFO_BURST;
+        for chunk in fifo.chunks(TX_LOAD_CHUNK_BYTES) {
+            burst[1..=chunk.len()].copy_from_slice(chunk);
+            self.transaction(&burst[..=chunk.len()])?;
+        }
         let queued = self.read_status(TXBYTES)?;
-        if usize::from(queued) != TX_PACKET_BYTES {
+        if usize::from(queued) != TX_FIFO_BYTES {
             return Err(Error::TxQueueMismatch {
-                expected: TX_PACKET_BYTES,
+                expected: TX_FIFO_BYTES,
                 actual: queued,
             });
         }
         self.transaction(&[STX])?;
+        // GPIO-clocked reads remain reliable while the CC1101 leaves TX.
+        self.use_hardware_spi(false);
 
         // Read the FIFO and MARCSTATE after the packet can finish. The CC1101
         // errata documents unreliable SPI reads of changing status fields.
@@ -259,9 +280,9 @@ impl Radio {
             state = self.read_status(MARCSTATE)? & 0x1f;
             bytes = self.read_status(TXBYTES)?;
             if bytes & 0x80 != 0 {
-                return Err(Error::TxUnderflow);
+                return Err(Error::TxUnderflow { state, bytes });
             }
-            if state == 0x01 && bytes == 0 {
+            if state == 0x01 && usize::from(bytes) <= TX_PADDING_BYTES {
                 return Ok(());
             }
             self.delay.delay_millis(1);
@@ -345,7 +366,7 @@ impl Radio {
         self.delay.delay_micros(2);
         let result = self.wait_ready().and_then(|()| {
             if self.hardware_spi {
-                let mut buffer = [0; TX_PACKET_BYTES + 1];
+                let mut buffer = [0; TX_LOAD_CHUNK_BYTES + 1];
                 let buffer = &mut buffer[..bytes.len()];
                 buffer.copy_from_slice(bytes);
                 self.spi.transfer(buffer).map_err(Error::Spi)?;
