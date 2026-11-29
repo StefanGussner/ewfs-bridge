@@ -4,8 +4,8 @@ Rust firmware for the YD-ESP32-C3 and the Ebyte E07-M1101D-SMA (CC1101).
 It verifies the SPI wiring and captures EWFS pulses at 433.92 MHz. Reception
 was bench-tested with STOP on channels 1 and 2 of a WAREMA Handsender 8K
 (article 2035343). The firmware can also encode and transmit handheld
-movement commands. A shutter response and Home Assistant integration still
-need to be verified.
+movement commands. UP and STOP were verified over the air on a shutter
+individually paired to channel 2.
 
 | ESP32-C3 | CC1101 | Jumper |
 | --- | --- | --- |
@@ -81,15 +81,14 @@ show the sender bits and raw word for comparison with labelled captures.
 
 ### Shutter and station setup
 
-The current remote channel drives all shutters together. To control a
-shutter individually, its EWFS receiver needs an address or channel that
+To control a shutter individually, its EWFS receiver needs an address or channel that
 the other receivers haven't learned. Check the receiver model and its
 pairing instructions before putting any receiver into learn mode. Leave
 the south and west stations paired to their respective groups so wind
 protection stays local to the original equipment.
 
-Start with one individual shutter channel. Nine individual shutters need
-more than one eight-channel sender identity. WAREMA documents individual
+Start with one individual shutter channel. A sender can address up to eight
+shutters individually when all eight channels are available. WAREMA documents individual
 and group pairing, including *Patentlernen* for compatible receivers that
 share a supply, in sections 4.5 and 4.6 of its
 [EWFS application guide](https://media.warema.com/dokumente/511633/816682_k.pdf).
@@ -104,3 +103,41 @@ mapping sender identities.
 WAREMA documents weather-triggered movements and periodic heartbeats for
 the eco. Captures are needed to determine which fields the stations send.
 [WAREMA eco manual](https://media.warema.com/dokumente/516285/warema_2032994_alhb_de_v2.pdf)
+
+## Home Assistant over USB
+
+Plug the ESP32 into the host that runs Home Assistant. On Linux, use its
+stable path under `/dev/serial/by-id/`. The bridge listens only on IPv4
+loopback. A containerized Home Assistant can use that endpoint with host
+networking.
+
+Install `pyserial` for the Python interpreter running the bridge. Create
+a local JSON configuration with the actual sender from your captures and
+only the channels you have verified individually. The following values
+are examples:
+
+```json
+{
+  "serial_port": "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_1234-if00",
+  "sender": "01234",
+  "covers": {
+    "2": "South Shutter East",
+    "3": "South Shutter 2"
+  }
+}
+```
+
+Start the bridge in a service under an account with access to the serial
+device. Run the package generator with the same configuration and HTTP
+port. Use the resulting YAML as a Home Assistant package and check the
+configuration before loading it.
+
+```sh
+python3 tools/home_assistant.py serve /path/to/ewfs.json
+python3 tools/home_assistant.py package /path/to/ewfs.json > ewfs_shutters.yaml
+```
+
+The package creates one cover per paired channel with Open, Close, and
+Stop controls. The radio confirms transmission. Home Assistant estimates
+cover state from the commands it sends because the shutters provide no
+position feedback over this connection.
