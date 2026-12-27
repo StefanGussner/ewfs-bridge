@@ -14,6 +14,7 @@ const SRX: u8 = 0x34;
 const STX: u8 = 0x35;
 const SIDLE: u8 = 0x36;
 const SFTX: u8 = 0x3b;
+const SNOP: u8 = 0x3d;
 const PARTNUM: u8 = 0x30;
 const VERSION: u8 = 0x31;
 const MARCSTATE: u8 = 0x35;
@@ -90,7 +91,7 @@ pub enum Error {
         expected: u8,
         actual: u8,
     },
-    NotReceiving(u8),
+    NotReceiving { state: u8, status: u8 },
     NotIdle(u8),
     PowerTableMismatch,
     TxQueueMismatch {
@@ -125,8 +126,8 @@ impl fmt::Display for Error {
                 f,
                 "register 0x{address:02x} read 0x{actual:02x}, expected 0x{expected:02x}"
             ),
-            Self::NotReceiving(state) => {
-                write!(f, "CC1101 did not enter RX (MARCSTATE=0x{state:02x})")
+            Self::NotReceiving { state, status } => {
+                write!(f, "CC1101 did not enter RX (MARCSTATE=0x{state:02x}, status=0x{status:02x})")
             }
             Self::NotIdle(state) => {
                 write!(f, "CC1101 did not return to idle (MARCSTATE=0x{state:02x})")
@@ -187,14 +188,21 @@ impl Radio {
         self.configure(EWFS_RX)?;
         self.transaction(&[SRX])?;
         let mut state = 0;
+        let mut status = 0;
         for _ in 0..25 {
             state = self.read_status(MARCSTATE)? & 0x1f;
             if state == 0x0d {
                 return Ok(());
             }
+            // Active-state register reads can be corrupted (SWRZ020E).
+            // A ready chip reporting RX in its SPI status byte also suffices.
+            status = self.transaction(&[SNOP])?;
+            if status & 0xf0 == 0x10 {
+                return Ok(());
+            }
             self.delay.delay_millis(1);
         }
-        Err(Error::NotReceiving(state))
+        Err(Error::NotReceiving { state, status })
     }
 
     pub fn transmit(&mut self, packet: &[u8; TX_BYTES], muted: bool) -> Result<(), Error> {

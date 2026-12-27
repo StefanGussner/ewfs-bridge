@@ -71,7 +71,7 @@ def serve(port, sender, covers, http_port):
         server.serve_forever()
 
 
-def package(sender, covers, http_port):
+def package(sender, covers, http_port, supervised_close=False):
     lines = [
         "rest_command:",
         "  ewfs_transmit:",
@@ -84,6 +84,16 @@ def package(sender, covers, http_port):
         "    mode: parallel",
         "    max: 12",
         "    sequence:",
+    ]
+    if supervised_close:
+        lines.extend([
+            '      - if: "{{ movement in [\'up\', \'stop\'] }}"',
+            "        then:",
+            "          - action: script.turn_off",
+            "            target:",
+            '              entity_id: "script.ewfs_supervised_close_{{ channel }}"',
+        ])
+    transmit_actions = [
         "      - action: rest_command.ewfs_transmit",
         "        data:",
         '          channel: "{{ channel }}"',
@@ -93,9 +103,34 @@ def package(sender, covers, http_port):
         "        then:",
         "          - stop: EWFS bridge did not confirm transmission",
         "            error: true",
+    ]
+    lines.extend(transmit_actions)
+    if supervised_close:
+        for channel, name in sorted(covers.items()):
+            lines.extend([
+                f"  ewfs_supervised_close_{channel}:",
+                f"    alias: {json.dumps(f'{name} supervised close')}",
+                "    icon: mdi:window-shutter",
+                "    mode: single",
+                "    variables:",
+                f"      channel: {channel}",
+                "      movement: down",
+                "    sequence:",
+                "      - repeat:",
+                "          count: 5",
+                "          sequence:",
+            ])
+            lines.extend(f"      {line}" for line in transmit_actions)
+            lines.extend([
+                '            - if: "{{ not repeat.last }}"',
+                "              then:",
+                "                - delay:",
+                "                    seconds: 6",
+            ])
+    lines.extend([
         "template:",
         "  - cover:",
-    ]
+    ])
     for channel, name in sorted(covers.items()):
         lines.extend([
             f"      - name: {json.dumps(name)}",
@@ -118,6 +153,11 @@ def main():
     parser.add_argument("mode", choices=("serve", "package"))
     parser.add_argument("config", type=Path)
     parser.add_argument("--http-port", type=int, default=8765)
+    parser.add_argument(
+        "--supervised-close",
+        action="store_true",
+        help="include per-shutter scripts for five attended DOWN commands",
+    )
     args = parser.parse_args()
     if not 1 <= args.http_port <= 65535:
         parser.error("HTTP port must be between 1 and 65535")
@@ -128,7 +168,7 @@ def main():
         parser.error(str(error))
 
     if args.mode == "package":
-        print(package(sender, covers, args.http_port))
+        print(package(sender, covers, args.http_port, args.supervised_close))
     else:
         serve(port, sender, covers, args.http_port)
 

@@ -1,3 +1,7 @@
 /target/
 /captures/
 *.sigrok
+/.venv/
+__pycache__/
+/ewfs.json
+/ewfs_shutters.yaml

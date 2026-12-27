@@ -1,4 +1,21 @@
-# EWFS bench firmware
+# EWFS Bridge for Home Assistant
+
+Control WAREMA EWFS shutters from Home Assistant over USB using an ESP32-C3
+and a CC1101 radio. The bridge uses your own paired handheld remote’s sender
+ID and supports up to eight channels. A group on the remote remains a group
+in Home Assistant.
+
+**[Einkaufsliste und Anleitung (PDF)](https://github.com/StefanGussner/ewfs-bridge/releases/latest/download/EWFS-Home-Assistant.pdf)** · **[Komplettpaket mit Firmware (ZIP)](https://github.com/StefanGussner/ewfs-bridge/releases/latest/download/EWFS.zip)** · [Anleitung auf Deutsch](ANLEITUNG.md)
+
+Download **EWFS.zip** from the [latest release](https://github.com/StefanGussner/ewfs-bridge/releases/latest)
+for the ready-to-flash image, setup tools and German installation guide.
+The setup assumes a Linux host running the Python bridge alongside Home Assistant
+with host networking. Home Assistant OS needs a different way to run the bridge.
+
+Issues and pull requests are welcome. Keep sender IDs, captures, generated
+configuration and raw serial logs out of public reports and commits.
+
+## Hardware and development
 
 Rust firmware for the YD-ESP32-C3 and the Ebyte E07-M1101D-SMA (CC1101).
 It verifies the SPI wiring and captures EWFS pulses at 433.92 MHz. Reception
@@ -24,11 +41,10 @@ SPI FIFO. Attach the 433 MHz antenna before any RF test.
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release
-espflash flash --chip esp32c3 --port /dev/cu.usbmodem213201 --before usb-reset --after watchdog-reset target/riscv32imc-unknown-none-elf/release/ewfs-bridge
+espflash flash --chip esp32c3 --port /dev/cu.usbmodemXXXX --before usb-reset --after watchdog-reset target/riscv32imc-unknown-none-elf/release/ewfs-bridge
 ```
 
-The example port is the one detected on the Mac. Use the corresponding
-`/dev/cu.usbmodem*` if it changes. The flash command writes the bootloader,
+Replace the sample port with your board’s native USB device path. The flash command writes the bootloader,
 partition table and application.
 
 Open the native serial port at 115200 and send each command with a newline.
@@ -60,7 +76,7 @@ To save the timings with host timestamps, install `pyserial` and run:
 
 ```sh
 mkdir -p captures
-python3 tools/capture.py /dev/cu.usbmodem213201 captures/south.txt --seconds 600
+python3 tools/capture.py /dev/cu.usbmodemXXXX captures/south.txt --seconds 600
 ```
 
 The capture tool uses the serial connection exclusively. Close any serial
